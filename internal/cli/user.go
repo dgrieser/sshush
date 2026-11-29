@@ -208,10 +208,11 @@ func (g *granter) handle(event proto.Event) error {
 		if decision != proto.Yes {
 			// an ask you said "not now" to comes up again with the next grant
 			g.skipped[event.ID] = true
+			g.told = false
 		} else {
+			// the grant is at rest again only with the result of the opening
 			fmt.Fprintln(os.Stderr, "Opening it; what the host asks for comes up here.")
 		}
-		g.told = false
 		return g.conn.Send(proto.Request{Op: proto.OpDecide, ID: event.ID, Decision: decision, Persist: g.persist})
 	case proto.EventQuestion:
 		fmt.Fprintf(os.Stderr, "\a\nsshush: %s (%s) asks:\n", term.PlainLine(event.Destination), event.ID)
