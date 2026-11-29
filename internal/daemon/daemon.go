@@ -404,7 +404,11 @@ func (d *Daemon) serve(raw net.Conn) {
 		go closeOnEOF(conn, cancel)
 		d.waitOpen(ctx, conn, request)
 	case proto.OpAttach:
-		d.attach(ctx, conn)
+		d.attach(ctx, conn, request.ID)
+	case proto.OpRelogin:
+		// asked outside of the running grant, which answers the host
+		ok, message := d.relogin(request.ID)
+		conn.Send(proto.Event{Type: proto.EventResult, ID: request.ID, OK: ok, Message: message})
 	case proto.OpAskpass:
 		// an askpass that is ended takes its question with it
 		go closeOnEOF(conn, cancel)
@@ -955,7 +959,8 @@ func (d *Daemon) look(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	e, there = d.entries[id]
-	if !there {
+	// a relogin may have started meanwhile: it opens the connection itself
+	if !there || e.opening {
 		return
 	}
 	if open {
@@ -978,8 +983,8 @@ func (d *Daemon) look(id string) {
 	go d.reopen(id, destination)
 }
 
-// reopen opens the connection of the ticket id again.
-func (d *Daemon) reopen(id, destination string) {
+// reopen opens the connection of the ticket id again; e.opening is set.
+func (d *Daemon) reopen(id, destination string) outcome {
 	result := d.connect(id)
 	if !result.ok && result.rejected {
 		result = d.connect(id)
@@ -992,7 +997,7 @@ func (d *Daemon) reopen(id, destination string) {
 			// closed while the login went on: nobody wants it any more
 			go d.disconnect(id, destination)
 		}
-		return
+		return outcome{reason: "the ticket was closed"}
 	}
 	e.opening = false
 	defer d.bump()
@@ -1023,6 +1028,70 @@ func (d *Daemon) reopen(id, destination string) {
 		e.nextTry = now.Add(e.pause)
 		d.logf("%s (%s): next try in %d seconds", destination, id, int(e.pause.Seconds()))
 	}
+	return result
+}
+
+// relogin closes the connection of the ticket id and logs in again under the
+// same ticket, the person at the grant answering the host: so the service
+// keeps a password for a connection that was opened without one (e.g. before
+// the service ran). What the ticket kept is forgotten first. message says how
+// it went.
+func (d *Daemon) relogin(id string) (ok bool, message string) {
+	d.mu.Lock()
+	destination, refused := d.reserveRelogin(id)
+	d.mu.Unlock()
+	if refused != "" {
+		return false, refused
+	}
+	return d.runRelogin(id, destination)
+}
+
+// reserveRelogin takes the ticket id for a relogin, so the service does not
+// open it meanwhile; refused says why it cannot be. d.mu is held.
+func (d *Daemon) reserveRelogin(id string) (destination, refused string) {
+	if record.CheckID(id) != nil {
+		return "", "not a ticket: " + id
+	}
+	e, there := d.entries[id]
+	switch {
+	case !there || !e.ticket:
+		return "", "no ticket " + id
+	case e.opening:
+		return "", "the service is opening it already"
+	case d.term == nil:
+		// nobody to ask: the connection would only be gone
+		return "", "no sshush grant runs to answer the host"
+	}
+	e.forgetSecrets()
+	e.open, e.opening, e.login = false, true, false
+	d.bump()
+	return e.Destination, ""
+}
+
+// runRelogin logs in again under the ticket id that reserveRelogin took.
+func (d *Daemon) runRelogin(id, destination string) (ok bool, message string) {
+	d.logf("%s (%s): logging in again", destination, id)
+	d.disconnect(id, destination)
+	result := d.reopen(id, destination)
+	if !result.ok {
+		reason := result.reason
+		if result.person {
+			reason = "no answer from the grant"
+		} else if reason == "" {
+			reason = "no reason given"
+		}
+		return false, reason + "; the connection is gone, the service opens it again as a lost one"
+	}
+	d.mu.Lock()
+	kept := false
+	if e, there := d.entries[id]; there {
+		kept = e.kept(time.Now())
+	}
+	d.mu.Unlock()
+	if kept {
+		return true, "logged in again, the password is kept"
+	}
+	return true, "logged in again, but no password is kept: the host asked for none, or the service keeps none (journalctl --user -u sshush)"
 }
 
 // retryAll: somebody to ask is there, what is gone is tried at once; d.mu is held.
@@ -1208,12 +1277,14 @@ func (d *Daemon) askpass(ctx context.Context, conn *proto.Conn, request proto.Re
 
 // --- the grant ------------------------------------------------------------------
 
-// attach: a grant is the terminal of the person. One at a time.
-func (d *Daemon) attach(ctx context.Context, conn *proto.Conn) {
+// attach: a grant is the terminal of the person. One at a time. relogin: the
+// ticket to log in again under, taken before the tickets that are gone are
+// tried again (one of them may be it).
+func (d *Daemon) attach(ctx context.Context, conn *proto.Conn, relogin string) {
 	d.mu.Lock()
 	if d.term != nil {
 		d.mu.Unlock()
-		conn.Send(proto.Event{Type: proto.EventError, Message: "another sshush grant is running: it takes the asks and answers the hosts"})
+		conn.Send(proto.Event{Type: proto.EventError, Message: proto.GrantRunning})
 		return
 	}
 	sess := newSession(conn)
@@ -1228,6 +1299,17 @@ func (d *Daemon) attach(ctx context.Context, conn *proto.Conn) {
 	sort.Slice(asks, func(i, j int) bool { return asks[i].Since.Before(asks[j].Since) })
 	for _, e := range asks {
 		sess.offer(e)
+	}
+	if relogin != "" {
+		destination, refused := d.reserveRelogin(relogin)
+		if refused != "" {
+			sess.named(relogin, "", false, refused)
+		} else {
+			go func() {
+				ok, message := d.runRelogin(relogin, destination)
+				sess.named(relogin, destination, ok, message)
+			}()
+		}
 	}
 	d.retryAll()
 	d.bump()

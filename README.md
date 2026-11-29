@@ -19,6 +19,7 @@ sshush open --direct "${ticket}" 'sh -s' < script.sh
 sshush open "${ticket}"                          # you: attach to the session on the host
 scp -o ControlPath="$(sshush path "${ticket}")" file user@jump.example.com:
 sshush grant user@jump.example.com -- -p 2222    # you, without an ask: prints the ticket
+sshush grant --relogin "${ticket}"               # you: log in again, the password is kept
 sshush status
 sshush close "${ticket}"
 journalctl --user -u sshush                      # what the service did
@@ -75,7 +76,13 @@ For you:
   it takes the asks as they come, and it is where hosts ask for your login when
   the service opens a lost connection and has no answer of its own. One `grant`
   runs at a time; `--yes` grants every ask, `--persist` sets how long a
-  connection stays without use once the service is stopped.
+  connection stays without use once the service is stopped. `--relogin TICKET`
+  closes the connection of a ticket and logs in again under it, so the service
+  keeps the password you type: for a connection opened while it kept none (after
+  a restart of the service, or with `--remember no`). The connection is gone for
+  the time of the login: `open --direct` calls end, commands in the tmux session
+  go on. A login that fails leaves the ticket to the service, which opens it
+  again as a lost one. With another `grant` running, the host asks there.
 - `status` lists the asks and the connections: `open`, `gone`, `needs your
   login`, `password kept`.
 - `close TICKET` closes the connection and forgets its password, or takes back an ask.
