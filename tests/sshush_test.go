@@ -294,7 +294,13 @@ type grant struct {
 
 func (w *world) grant(args ...string) *grant {
 	w.t.Helper()
-	cmd := exec.Command(binary, append([]string{"grant"}, args...)...)
+	return w.onTerminal(append([]string{"grant"}, args...)...)
+}
+
+// onTerminal runs sshush with args on a terminal of its own, as a person does.
+func (w *world) onTerminal(args ...string) *grant {
+	w.t.Helper()
+	cmd := exec.Command(binary, args...)
 	cmd.Env = append(append([]string(nil), w.env...), "TERM=dumb")
 	g := &grant{w: w, cmd: cmd, shown: &syncBuffer{}, stdout: &syncBuffer{}, done: make(chan struct{})}
 	cmd.Stdout = g.stdout
@@ -1059,4 +1065,88 @@ func TestCommandRunsInATmuxSessionAndItsResultComesBack(t *testing.T) {
 	if string(output) != "kept\n" {
 		t.Fatalf("output: %q", output)
 	}
+}
+
+func TestReloginKeepsThePasswordUnderTheSameTicket(t *testing.T) {
+	w := newWorld(t)
+	w.startService("--remember", "no")
+	w.file("fail", "auth")
+	ticket := w.granted([]string{"example"}, "secret")
+	if strings.Contains(w.status(), "password kept") {
+		t.Fatal("kept by a service that keeps none")
+	}
+	// a service that keeps them takes the connection over, without its password
+	w.stopService()
+	w.startService()
+	w.waitUntil(func() bool { return strings.Contains(w.status(), "open  "+ticket) }, "not taken over")
+	if strings.Contains(w.status(), "password kept") {
+		t.Fatal("a password out of nowhere")
+	}
+
+	// then it stays, as every grant
+	r := w.grant("--relogin", ticket)
+	r.answer("asks:", 1, "secret")
+	r.rest(1)
+	if code, tickets := r.end(); code != 0 || len(tickets) != 0 {
+		t.Fatalf("relogin: %d %v\n%s\nservice:\n%s", code, tickets, r.shown, w.log)
+	}
+	assertContains(t, r.shown.String(), "example ("+ticket+"): logged in again, the password is kept", "the user is told")
+	if !regexp.MustCompile(`(?m)^open  ` + ticket + `  example  .*password kept$`).MatchString(w.status()) {
+		t.Fatalf("status: %s\nservice:\n%s", w.status(), w.log)
+	}
+	asked := len(w.lines("asked"))
+	w.lose(ticket)
+	w.waitUntil(func() bool { return w.isUp(ticket) }, "not opened again with the kept password")
+	if n := len(w.lines("asked")); n != asked+1 {
+		t.Fatalf("the service answers the host itself: %d questions, %d before", n, asked)
+	}
+
+	// with a grant running, the host asks there
+	g := w.grant()
+	g.rest(1)
+	done := w.start("grant", "--relogin", ticket)
+	if code := done.wait(t); code != 1 {
+		t.Fatalf("relogin without a terminal: %d", code)
+	}
+	r = w.grant("--relogin", ticket)
+	g.answer("asks:", 1, "secret")
+	r.wait()
+	if r.code != 0 {
+		t.Fatalf("relogin through the grant: %d\n%s\nservice:\n%s", r.code, r.shown, w.log)
+	}
+	assertContains(t, r.shown.String(), "running sshush grant", "the user is told where")
+	assertContains(t, r.shown.String(), "the password is kept", "the user is told")
+	g.end()
+}
+
+func TestReloginThatFailsLeavesTheTicketToTheService(t *testing.T) {
+	w := newWorld(t)
+	w.startService()
+	ticket := w.granted([]string{"example"})
+	for _, args := range [][]string{{"--relogin", "nosuch"}, {"--relogin", "zzzzzz"}, {"--relogin", ticket, "example"}} {
+		r := w.grant(args...)
+		r.wait()
+		if r.code != 1 {
+			t.Fatalf("%v: %d\n%s", args, r.code, r.shown)
+		}
+	}
+	w.file("fail", "auth")
+	w.file("tries", "1")
+	r := w.grant("--relogin", ticket)
+	// a typed password the host refuses is forgotten, and asked for once more
+	r.answer("asks:", 1, "wrong")
+	r.answer("asks:", 2, "wrong")
+	r.wait()
+	if r.code != 1 {
+		t.Fatalf("relogin: %d\n%s", r.code, r.shown)
+	}
+	assertContains(t, r.shown.String(), "the service opens it again as a lost one", "the user is told")
+	if !strings.Contains(w.status(), "gone  "+ticket) {
+		t.Fatalf("status: %s", w.status())
+	}
+	// the host lets you in again: a grant has the service try at once
+	os.Remove(filepath.Join(w.dir, "fail"))
+	g := w.grant()
+	w.waitUntil(func() bool { return w.isUp(ticket) }, "not opened again")
+	g.end()
 }

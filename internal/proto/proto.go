@@ -19,12 +19,16 @@ const (
 	OpStatus  = "status"  // the asks and the tickets
 	OpClose   = "close"   // close a connection, or take back an ask
 	OpWait    = "wait"    // wait until the connection of a ticket is open
-	OpAttach  = "attach"  // a grant: the terminal of the person
+	OpAttach  = "attach"  // a grant: the terminal of the person; with ID a relogin of that ticket
 	OpGrant   = "grant"   // grant: open a connection to a destination
 	OpDecide  = "decide"  // grant: the decision on an ask
 	OpAnswer  = "answer"  // grant: the answer to a question of a host
 	OpAskpass = "askpass" // the askpass of ssh: what the host asks
+	OpRelogin = "relogin" // log in again under a ticket, the person at the grant answering
 )
+
+// GrantRunning is the error of an attach while another grant is attached.
+const GrantRunning = "another sshush grant is running: it takes the asks and answers the hosts"
 
 // Decisions on an ask.
 const (

@@ -25,6 +25,7 @@ func grantCommand() *cobra.Command {
 	var (
 		yes     bool
 		persist string
+		relogin string
 	)
 	cmd := &cobra.Command{
 		Use:     "grant [DESTINATION] [-- SSH OPTIONS]",
@@ -33,6 +34,15 @@ func grantCommand() *cobra.Command {
 		Long: `Without DESTINATION: show what was asked for and have the service open the
 connections you grant; prints their tickets. With DESTINATION: open a connection
 to it, asked for or not, and print its ticket.
+
+With --relogin TICKET: close the connection of TICKET and log in again under
+the same ticket, so the service keeps the password you type - for a connection
+opened while it kept none (after a restart of the service, or a host that let
+you in by key then). What the ticket kept before is forgotten. The connection
+is gone for the time of the login: what runs through it with 'open --direct'
+ends, what runs in the tmux session on the host goes on. A login that fails
+leaves the ticket to the service, which opens it again as a lost one. When
+another grant runs, the host asks there, and this one ends with the result.
 
 Then it stays, until you end it with Ctrl-C: it takes the asks as they come,
 and it is the terminal where the hosts ask for your login (password, second
@@ -44,7 +54,8 @@ grant needs a terminal. That keeps an agent from granting by mistake; what
 really keeps it out is your login, so a host that lets your keys in without one
 is not protected by this tool.`,
 		Example: `  sshush grant
-  sshush grant user@jump.example.com -- -p 2222`,
+  sshush grant user@jump.example.com -- -p 2222
+  sshush grant --relogin "${ticket}"`,
 		ValidArgsFunction: completeHosts,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			destination, options, err := splitDash(cmd, args)
@@ -53,6 +64,14 @@ is not protected by this tool.`,
 			}
 			if persist != "" && !record.ValidPersist(persist) {
 				return fmt.Errorf("not a time: %s", persist)
+			}
+			if relogin != "" {
+				if destination != "" || len(options) > 0 {
+					return fmt.Errorf("--relogin takes a ticket, not a destination as well")
+				}
+				if err := record.CheckID(relogin); err != nil {
+					return err
+				}
 			}
 			// A person decides, and the host needs somewhere to ask for the login.
 			if !term.IsTerminal(os.Stdin) {
@@ -63,14 +82,22 @@ is not protected by this tool.`,
 				return err
 			}
 			defer conn.Close()
-			first, err := request(conn, proto.Request{Op: proto.OpAttach})
+			// a ticket to log in again under goes with the attach: the service
+			// could start to open it again for the new terminal before a later
+			// request
+			first, err := request(conn, proto.Request{Op: proto.OpAttach, ID: relogin})
 			if err != nil {
 				return exitWith(1, "the sshush service stopped")
+			}
+			if relogin != "" && first.Type == proto.EventError && first.Message == proto.GrantRunning {
+				// the running grant answers the host
+				return reloginThroughGrant(relogin)
 			}
 			if first.Type == proto.EventError {
 				return exitWith(1, "%s", first.Message)
 			}
-			g := &granter{conn: conn, yes: yes, persist: persist, skipped: map[string]bool{}, watching: first.Watching}
+			g := &granter{conn: conn, yes: yes, persist: persist, skipped: map[string]bool{}, watching: first.Watching,
+				target: relogin, relogin: relogin != ""}
 			if destination != "" {
 				dir, err := os.Getwd()
 				if err != nil {
@@ -88,6 +115,9 @@ is not protected by this tool.`,
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "grant every ask without a question")
 	cmd.Flags().StringVarP(&persist, "persist", "p", "",
 		`close the connection after this long without use (default of the service: 8h; "yes" for never)`)
+	cmd.Flags().StringVarP(&relogin, "relogin", "r", "",
+		"log in again under TICKET, so the service keeps the password you type")
+	cmd.RegisterFlagCompletionFunc("relogin", completeTickets(proto.StateOpen, proto.StateGone))
 	return cmd
 }
 
@@ -97,6 +127,7 @@ type granter struct {
 	yes      bool
 	persist  string
 	target   string // the destination named, until its result
+	relogin  bool   // target is a ticket to log in again under
 	skipped  map[string]bool
 	watching int
 	told     bool
@@ -233,10 +264,16 @@ func (g *granter) handle(event proto.Event) error {
 		if named {
 			g.target = ""
 			if !event.OK {
+				if g.relogin {
+					return exitWith(1, "%s", event.Message)
+				}
 				return exitWith(1, "no connection to %s: %s", event.Destination, event.Message)
 			}
 		}
-		if event.OK {
+		if named && g.relogin {
+			g.relogin = false
+			g.say("%s (%s): %s", term.PlainLine(event.Destination), event.ID, event.Message)
+		} else if event.OK {
 			fmt.Fprintf(os.Stderr, "Ticket of %s:\n", event.Destination)
 			fmt.Println(event.ID)
 		}
@@ -290,6 +327,26 @@ func line(r proto.Record) string {
 		text += "  password kept"
 	}
 	return text
+}
+
+// reloginThroughGrant has the service log in again under id, with the running
+// grant answering the host.
+func reloginThroughGrant(id string) error {
+	conn, err := dial()
+	if err != nil {
+		return exitWith(1, "no sshush service is running")
+	}
+	defer conn.Close()
+	fmt.Fprintf(os.Stderr, "Logging in again; what the host asks for comes up on the terminal of the running sshush grant.\n")
+	event, err := request(conn, proto.Request{Op: proto.OpRelogin, ID: id})
+	if err != nil {
+		return exitWith(1, "the sshush service stopped")
+	}
+	if !event.OK {
+		return exitWith(1, "%s", event.Message)
+	}
+	fmt.Fprintln(os.Stderr, event.Message)
+	return nil
 }
 
 func statusCommand() *cobra.Command {
